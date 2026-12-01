@@ -1,0 +1,222 @@
+name: Envoy PR 49660 compiler-gated hosted validation
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - validation/envoy-49660-safe-compiler-gating-20261201
+
+jobs:
+  native-compiler-gate:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-64 Clang exclusion
+            runner: ubuntu-24.04
+            asset: bazel-9.3.2-linux-x86_64
+            sha256: 2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06
+            platform: linux_x64
+            uname: x86_64
+            compiler_config: ""
+            expect_flag: "false"
+          - name: x86-64 GCC hardening
+            runner: ubuntu-24.04
+            asset: bazel-9.3.2-linux-x86_64
+            sha256: 2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06
+            platform: linux_x64
+            uname: x86_64
+            compiler_config: --config=gcc
+            expect_flag: "true"
+          - name: AArch64 Clang hardening
+            runner: ubuntu-24.04-arm
+            asset: bazel-9.3.2-linux-arm64
+            sha256: 13d5677509ac5e52f28139d76b1343e8a4aa494451558222599abbb86bff92cb
+            platform: linux_arm64
+            uname: aarch64
+            compiler_config: ""
+            expect_flag: "true"
+    steps:
+      - name: Check out the corrected immutable PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Aqaboos/envoy
+          ref: 85a5b35acd315f7905937d62b66176431268eb9d
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify source and runner identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "85a5b35acd315f7905937d62b66176431268eb9d"
+          test "$(git hash-object bazel/BUILD)" = "179d7910f9466475232634628d6fa09ee48196d7"
+          test "$(git hash-object bazel/envoy_internal.bzl)" = "9ebe096c7e6da4f0a1bac37f7f609d25900e5cc1"
+          test "$(git hash-object changelogs/current/minor_behavior_changes/build__stack_clash_protection.rst)" = "fb41a32f09d73c819f311547c8dad5e8f43483db"
+          test "$(uname -m)" = "${{ matrix.uname }}"
+          git diff --exit-code
+          printf 'Validated source commit: %s\n' "$(git rev-parse HEAD)"
+          printf 'Native runner architecture: %s\n' "$(uname -m)"
+
+      - name: Install the repository-pinned Bazel release
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error \
+            --output bazel-9.3.2 \
+            "https://github.com/bazelbuild/bazel/releases/download/9.3.2/${{ matrix.asset }}"
+          echo "${{ matrix.sha256 }}  bazel-9.3.2" | sha256sum --check
+          chmod +x bazel-9.3.2
+          ./bazel-9.3.2 --version
+
+      - name: Create disposable compiler-gate targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stack_clash_probe_ci
+          cat > stack_clash_probe_ci/BUILD.bazel <<'EOF'
+          load("@rules_cc//cc:defs.bzl", "cc_binary")
+          load("//bazel:envoy_internal.bzl", "envoy_copts")
+
+          cc_binary(
+              name = "baseline",
+              srcs = ["probe.cc"],
+          )
+
+          cc_binary(
+              name = "hardened",
+              srcs = ["probe.cc"],
+              copts = envoy_copts(),
+          )
+
+          cc_binary(
+              name = "varargs_probe",
+              srcs = ["varargs_probe.cc"],
+              copts = envoy_copts(),
+          )
+          EOF
+          cat > stack_clash_probe_ci/probe.cc <<'EOF'
+          extern "C" __attribute__((noinline, used))
+          unsigned long long stack_probe(unsigned long size) {
+            volatile unsigned char* frame =
+                static_cast<volatile unsigned char*>(__builtin_alloca(size));
+            frame[0] = 0x41;
+            frame[size - 1] = 0x42;
+            return static_cast<unsigned long long>(frame[0]) +
+                   static_cast<unsigned long long>(frame[size - 1]);
+          }
+
+          int main() {
+            return stack_probe(1024UL * 1024UL) == 0x83ULL ? 0 : 1;
+          }
+          EOF
+          cat > stack_clash_probe_ci/varargs_probe.cc <<'EOF'
+          #include <cstdarg>
+          #include <cstdio>
+          #include <cstring>
+
+          __attribute__((noinline)) int check_varargs(const char* format, ...) {
+            char buffer[32768];
+            va_list args;
+            va_start(args, format);
+            const int written = std::vsnprintf(buffer, sizeof(buffer), format, args);
+            va_end(args);
+            return written > 0 && std::strcmp(buffer, "-1.250000e+00") == 0 ? 0 : 1;
+          }
+
+          int main() { return check_varargs("%.6e", -1.25); }
+          EOF
+
+      - name: Verify the corrected Bazel selector
+        shell: bash
+        run: |
+          set -euo pipefail
+          config_args=()
+          if [ -n "${{ matrix.compiler_config }}" ]; then
+            config_args=("${{ matrix.compiler_config }}")
+          fi
+          bazel=(./bazel-9.3.2 --nosystem_rc --nohome_rc \
+            --output_user_root="${RUNNER_TEMP}/bazel-root")
+          "${bazel[@]}" aquery "${config_args[@]}" \
+            -c opt \
+            --platforms="//bazel/platforms:${{ matrix.platform }}" \
+            'mnemonic("CppCompile", //stack_clash_probe_ci:baseline)' \
+            --output=textproto | tee baseline.aquery.txt
+          "${bazel[@]}" aquery "${config_args[@]}" \
+            -c opt \
+            --platforms="//bazel/platforms:${{ matrix.platform }}" \
+            'mnemonic("CppCompile", //stack_clash_probe_ci:hardened)' \
+            --output=textproto | tee hardened.aquery.txt
+          if grep -q -- '-fstack-clash-protection' baseline.aquery.txt; then
+            echo 'Unexpected hardening flag in the baseline control.' >&2
+            exit 1
+          fi
+          if [ "${{ matrix.expect_flag }}" = true ]; then
+            grep -q -- '-fstack-clash-protection' hardened.aquery.txt
+          elif grep -q -- '-fstack-clash-protection' hardened.aquery.txt; then
+            echo 'Unsafe stack-clash flag reached excluded x86-64 Clang.' >&2
+            exit 1
+          fi
+
+      - name: Build and execute all native controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          config_args=()
+          if [ -n "${{ matrix.compiler_config }}" ]; then
+            config_args=("${{ matrix.compiler_config }}")
+          fi
+          ./bazel-9.3.2 --nosystem_rc --nohome_rc \
+            --output_user_root="${RUNNER_TEMP}/bazel-root" build \
+            "${config_args[@]}" \
+            -c opt \
+            --platforms="//bazel/platforms:${{ matrix.platform }}" \
+            --jobs=2 \
+            --local_resources=cpu=2 \
+            --local_resources=memory=8000 \
+            --color=no \
+            --curses=no \
+            --show_progress_rate_limit=15 \
+            --subcommands \
+            //stack_clash_probe_ci:baseline \
+            //stack_clash_probe_ci:hardened \
+            //stack_clash_probe_ci:varargs_probe 2>&1 | tee bazel-build.log
+          if [ "${{ matrix.expect_flag }}" = true ]; then
+            grep -q -- '-fstack-clash-protection' bazel-build.log
+          elif grep -q -- '-fstack-clash-protection' bazel-build.log; then
+            echo 'Unsafe stack-clash flag reached excluded x86-64 Clang build.' >&2
+            exit 1
+          fi
+          bazel-bin/stack_clash_probe_ci/baseline
+          bazel-bin/stack_clash_probe_ci/hardened
+          bazel-bin/stack_clash_probe_ci/varargs_probe
+
+      - name: Verify expected stack-probe code generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variant in baseline hardened; do
+            objdump -d --disassemble=stack_probe --no-show-raw-insn \
+              "bazel-bin/stack_clash_probe_ci/${variant}" \
+              | sed -n '/<stack_probe>:/,/^$/p' \
+              | sed -E 's/^[[:space:]]*[0-9a-f]+:[[:space:]]*//' \
+              | tee "${variant}.instructions.txt"
+            test -s "${variant}.instructions.txt"
+          done
+          if [ "${{ matrix.expect_flag }}" = true ]; then
+            ! cmp -s baseline.instructions.txt hardened.instructions.txt
+            baseline_lines="$(wc -l < baseline.instructions.txt)"
+            hardened_lines="$(wc -l < hardened.instructions.txt)"
+            test "${hardened_lines}" -gt "${baseline_lines}"
+            printf 'baseline instruction lines: %s\n' "${baseline_lines}"
+            printf 'hardened instruction lines: %s\n' "${hardened_lines}"
+          fi
+          sha256sum \
+            bazel-bin/stack_clash_probe_ci/baseline \
+            bazel-bin/stack_clash_probe_ci/hardened \
+            bazel-bin/stack_clash_probe_ci/varargs_probe
