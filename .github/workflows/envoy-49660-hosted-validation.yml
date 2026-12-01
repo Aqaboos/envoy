@@ -1,0 +1,139 @@
+name: Envoy PR 49660 exact-head hosted validation
+
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - validation/envoy-49660-exact-head-20261201
+
+jobs:
+  native-architecture-probe:
+    name: ${{ matrix.name }} exact-head Bazel A/B
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86-64
+            runner: ubuntu-24.04
+            asset: bazel-9.3.2-linux-x86_64
+            sha256: 2e14c55c298752d71e8a0bbd762665ffce5966c9ad00ec5d1a8b82a58e7bfa06
+            platform: linux_x64
+            uname: x86_64
+          - name: AArch64
+            runner: ubuntu-24.04-arm
+            asset: bazel-9.3.2-linux-arm64
+            sha256: 13d5677509ac5e52f28139d76b1343e8a4aa494451558222599abbb86bff92cb
+            platform: linux_arm64
+            uname: aarch64
+    steps:
+      - name: Check out the immutable PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Aqaboos/envoy
+          ref: 0162d4d94b913fd941fd9be2c706c26701bf53a7
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Verify source and runner identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "0162d4d94b913fd941fd9be2c706c26701bf53a7"
+          test "$(git hash-object bazel/envoy_internal.bzl)" = "0bc845ab51b6757e90efe10105e9508ba534f406"
+          test "$(uname -m)" = "${{ matrix.uname }}"
+          git diff --exit-code
+          printf 'Validated source commit: %s\n' "$(git rev-parse HEAD)"
+          printf 'Native runner architecture: %s\n' "$(uname -m)"
+
+      - name: Install the repository-pinned Bazel release
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --location --silent --show-error             --output bazel-9.3.2             "https://github.com/bazelbuild/bazel/releases/download/9.3.2/${{ matrix.asset }}"
+          echo "${{ matrix.sha256 }}  bazel-9.3.2" | sha256sum --check
+          chmod +x bazel-9.3.2
+          ./bazel-9.3.2 --version
+
+      - name: Create disposable exact-function A/B targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p stack_clash_probe_ci
+          cat > stack_clash_probe_ci/BUILD.bazel <<'EOF'
+          load("@rules_cc//cc:defs.bzl", "cc_binary")
+          load("//bazel:envoy_internal.bzl", "envoy_copts")
+
+          cc_binary(
+              name = "baseline",
+              srcs = ["probe.cc"],
+          )
+
+          cc_binary(
+              name = "hardened",
+              srcs = ["probe.cc"],
+              copts = envoy_copts(),
+          )
+          EOF
+          cat > stack_clash_probe_ci/probe.cc <<'EOF'
+          extern "C" __attribute__((noinline, used))
+          unsigned long long stack_probe(unsigned long size) {
+            volatile unsigned char* frame =
+                static_cast<volatile unsigned char*>(__builtin_alloca(size));
+            frame[0] = 0x41;
+            frame[size - 1] = 0x42;
+            return static_cast<unsigned long long>(frame[0]) +
+                   static_cast<unsigned long long>(frame[size - 1]);
+          }
+
+          int main() {
+            return stack_probe(1024UL * 1024UL) == 0x83ULL ? 0 : 1;
+          }
+          EOF
+
+      - name: Verify the patched Bazel selector
+        shell: bash
+        run: |
+          set -euo pipefail
+          bazel=(./bazel-9.3.2 --nosystem_rc --nohome_rc             --output_user_root="${RUNNER_TEMP}/bazel-root")
+          "${bazel[@]}" aquery             -c opt             --platforms="//bazel/platforms:${{ matrix.platform }}"             'mnemonic("CppCompile", //stack_clash_probe_ci:baseline)'             --output=textproto | tee baseline.aquery.txt
+          "${bazel[@]}" aquery             -c opt             --platforms="//bazel/platforms:${{ matrix.platform }}"             'mnemonic("CppCompile", //stack_clash_probe_ci:hardened)'             --output=textproto | tee hardened.aquery.txt
+          if grep -q -- '-fstack-clash-protection' baseline.aquery.txt; then
+            echo 'Unexpected hardening flag in the baseline control.' >&2
+            exit 1
+          fi
+          grep -q -- '-fstack-clash-protection' hardened.aquery.txt
+          test "$(grep -o -- '-fstack-clash-protection' hardened.aquery.txt | wc -l)" -eq 1
+
+      - name: Build and execute both native controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./bazel-9.3.2 --nosystem_rc --nohome_rc             --output_user_root="${RUNNER_TEMP}/bazel-root" build             -c opt             --platforms="//bazel/platforms:${{ matrix.platform }}"             --jobs=2             --local_resources=cpu=2             --local_resources=memory=8000             --color=no             --curses=no             --show_progress_rate_limit=15             --subcommands             //stack_clash_probe_ci:baseline             //stack_clash_probe_ci:hardened 2>&1 | tee bazel-build.log
+          grep -q -- '-fstack-clash-protection' bazel-build.log
+          bazel-bin/stack_clash_probe_ci/baseline
+          bazel-bin/stack_clash_probe_ci/hardened
+
+      - name: Verify stack-probe code generation
+        shell: bash
+        run: |
+          set -euo pipefail
+          for variant in baseline hardened; do
+            objdump -d --disassemble=stack_probe --no-show-raw-insn               "bazel-bin/stack_clash_probe_ci/${variant}"               | sed -n '/<stack_probe>:/,/^$/p'               | sed -E 's/^[[:space:]]*[0-9a-f]+:[[:space:]]*//'               | tee "${variant}.instructions.txt"
+            test -s "${variant}.instructions.txt"
+          done
+          if cmp -s baseline.instructions.txt hardened.instructions.txt; then
+            echo 'Baseline and hardened stack_probe instructions are identical.' >&2
+            exit 1
+          fi
+          baseline_lines="$(wc -l < baseline.instructions.txt)"
+          hardened_lines="$(wc -l < hardened.instructions.txt)"
+          test "${hardened_lines}" -gt "${baseline_lines}"
+          printf 'baseline instruction lines: %s\n' "${baseline_lines}"
+          printf 'hardened instruction lines: %s\n' "${hardened_lines}"
+          sha256sum             bazel-bin/stack_clash_probe_ci/baseline             bazel-bin/stack_clash_probe_ci/hardened
+          diff -u baseline.instructions.txt hardened.instructions.txt || true
+
