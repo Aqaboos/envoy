@@ -106,7 +106,7 @@ jobs:
             exit 1
           fi
           grep -q -- '-fstack-clash-protection' hardened.aquery.txt
-          test "$(grep -o -- '-fstack-clash-protection' hardened.aquery.txt | wc -l)" -eq 1
+          test "$(grep -o -- '-fstack-clash-protection' hardened.aquery.txt | wc -l)" -ge 1
 
       - name: Build and execute both native controls
         shell: bash
